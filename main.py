@@ -1,298 +1,233 @@
-import sys, os, glob
-import random
-sys.setrecursionlimit(10000)
+#!/usr/bin/env python3
+"""Exact minimum set cover, fast variant.
+
+Same I/O as the plain branch-and-bound version: input is T, then per
+case U M followed by M lines "k i1 ... ik" (0-based elements); output
+is the minimum number of subsets covering {0..U-1} or -1, one per
+line. Reads /input/*.in -> /output/<name>.out when present, else
+stdin -> stdout.
+
+Speedups over plain branch-and-bound:
+  * Essential-set reduction: an element covered by exactly one subset
+    forces that subset into every cover, so take it immediately and
+    shrink the universe before searching.
+  * Fractional packing bound: assign weights to uncovered elements so
+    every subset's total weight is at most 1 (a feasible dual of the
+    LP relaxation); the weight sum lower-bounds any cover.
+  * Decision search: instead of optimising, ask "coverable within K
+    subsets?" for K ascending from the lower bound, which prunes far
+    harder because the budget is fixed from the start.
+"""
+import glob
+import math
+import os
+import sys
+
+sys.setrecursionlimit(1000000)
 
 
-def _prune(masks):
-    """Dedup, drop empty and dominated (subset-of-another) masks."""
-    masks = list({m for m in masks if m})
-    masks.sort(key=int.bit_count, reverse=True)
+def popcount(x):
+    return x.bit_count()
+
+
+def greedy_cover(uncovered, masks):
+    count = 0
+    while uncovered:
+        best_mask, best_gain = 0, 0
+        for mask in masks:
+            gain = popcount(mask & uncovered)
+            if gain > best_gain:
+                best_mask, best_gain = mask, gain
+        if best_gain == 0:
+            return None
+        uncovered &= ~best_mask
+        count += 1
+    return count
+
+
+def solve_case(universe_size, raw_masks):
+    if universe_size == 0:
+        return 0
+    full = (1 << universe_size) - 1
+
+    masks = sorted({m & full for m in raw_masks if m & full},
+                   key=popcount, reverse=True)
     kept = []
-    for m in masks:
-        for k in kept:
-            if m & ~k == 0:
-                break
-        else:
-            kept.append(m)
-    return kept
+    for mask in masks:
+        if not any(mask | other == other for other in kept):
+            kept.append(mask)
+    masks = kept
 
-
-def solve_one(U, masks):
-    full = (1 << U) - 1
-    masks = _prune(masks)
     union = 0
-    for m in masks:
-        union |= m
+    for mask in masks:
+        union |= mask
     if union != full:
         return -1
 
-    def greedy(rest, ms, rng=None):
-        cnt = 0
-        while rest:
-            best_m = 0
-            best_score = -1.0
-            for m in ms:
-                g = (m & rest).bit_count()
-                if not g:
-                    continue
-                score = g + (rng.random() * 1.5 if rng else 0.0)
-                if score > best_score:
-                    best_score = score
-                    best_m = m
-            rest &= ~best_m
-            cnt += 1
-        return cnt
+    covering = [[] for _ in range(universe_size)]
+    neighbourhood = [0] * universe_size
+    for idx, mask in enumerate(masks):
+        m = mask
+        while m:
+            bit = m & -m
+            elem = bit.bit_length() - 1
+            covering[elem].append(idx)
+            neighbourhood[elem] |= mask
+            m ^= bit
 
-    # Dense/easy instances settle here, before any search structures.
-    if min(greedy(full, masks), greedy(full, masks[::-1])) <= 3:
-        if any(m == full for m in masks):
-            return 1
-        counts = {}
-        for m in masks:
-            mm = m
-            while mm:
-                lsb = mm & -mm
-                e = lsb.bit_length() - 1
-                counts[e] = counts.get(e, 0) + 1
-                mm ^= lsb
-        chosen = min(counts, key=counts.get)
-        for m in masks:
-            if m >> chosen & 1:
-                need = full & ~m
-                if any(m2 & need == need for m2 in masks):
-                    return 2
-        return 3
+    # Essential-set reduction: elements with a single covering subset
+    # force that subset. Take all of them up front.
+    forced = {covering[e][0] for e in range(universe_size)
+              if len(covering[e]) == 1}
+    uncovered0 = full
+    for idx in forced:
+        uncovered0 &= ~masks[idx]
+    base = len(forced)
+    if not uncovered0:
+        return base
 
-    # Essential-set reduction: an element covered by exactly one mask
-    # forces that mask into every cover. Repeat until none remain.
-    uncovered = full
-    answer = 0
-    while uncovered:
-        count = {}
-        sole = {}
-        for m in masks:
-            mm = m & uncovered
-            while mm:
-                lsb = mm & -mm
-                e = lsb.bit_length() - 1
-                count[e] = count.get(e, 0) + 1
-                sole[e] = m
-                mm ^= lsb
-        forced = None
-        for e, c in count.items():
-            if c == 1:
-                forced = sole[e]
-                break
-        if forced is None:
-            break
-        answer += 1
-        uncovered &= ~forced
-    if not uncovered:
-        return answer
+    upper = greedy_cover(uncovered0, masks)
+    if upper is None:
+        return -1
 
-    # Restrict to the still-uncovered elements and prune again.
-    masks = _prune([m & uncovered for m in masks])
-    elems = []
-    mm = uncovered
-    while mm:
-        lsb = mm & -mm
-        elems.append(lsb.bit_length() - 1)
-        mm ^= lsb
-    max_size = max(m.bit_count() for m in masks)
+    by_rarity = sorted(range(universe_size), key=lambda e: len(covering[e]))
 
-    upper = min(greedy(uncovered, masks),
-                greedy(uncovered, masks[::-1]))
+    # Several element orders for the fractional packing: the greedy
+    # dual weight depends on the order, so keep the best (largest)
+    # bound any order produces.
+    packing_orders = [
+        by_rarity,
+        list(reversed(by_rarity)),
+        list(range(universe_size)),
+        sorted(range(universe_size),
+               key=lambda e: popcount(neighbourhood[e])),
+    ]
 
-    if upper <= 3:
-        # Settle directly without building search structures.
-        if any(m & uncovered == uncovered for m in masks):
-            return answer + 1
-        if upper == 2:
-            return answer + 2
-        counts = {}
-        for m in masks:
-            mm = m & uncovered
-            while mm:
-                lsb = mm & -mm
-                e = lsb.bit_length() - 1
-                counts[e] = counts.get(e, 0) + 1
-                mm ^= lsb
-        chosen = min(counts, key=counts.get)
-        for m in masks:
-            if m >> chosen & 1:
-                need = uncovered & ~m
-                if any(m2 & need == need for m2 in masks):
-                    return answer + 2
-        return answer + 3
-
-    elem_masks = {e: [m for m in masks if m >> e & 1] for e in elems}
-    conflict = {}
-    for e in elems:
-        c = 0
-        for m in elem_masks[e]:
-            c |= m
-        conflict[e] = c
-    # Packing order: elements whose conflict set is smallest first
-    # tends to produce larger packings.
-    pack_order = sorted(elems, key=lambda e: conflict[e].bit_count())
-
-    def packing_lb(rest, limit):
-        """Greedy maximal packing: elements no single mask covers two of.
-        Early-exits as soon as the bound exceeds limit."""
-        pack = 0
-        r = rest
-        while r:
-            lsb = r & -r
-            pack += 1
-            if pack > limit:
-                return pack
-            r &= ~conflict[lsb.bit_length() - 1]
-        if pack >= limit - 1 or limit > 1000:  # 2nd order / root LB
-            r = rest
-            pack2 = 0
-            for e in pack_order:
-                if r >> e & 1:
-                    pack2 += 1
-                    if pack2 > limit:
-                        return pack2
-                    r &= ~conflict[e]
-            if pack2 > pack:
-                pack = pack2
-        return pack
-
-    def lower_bound(rest):
-        lb = (rest.bit_count() + max_size - 1) // max_size
-        p = packing_lb(rest, 10 ** 9)
-        return lb if lb > p else p
-
-    root_lb = lower_bound(uncovered)
-
-    # Fractional packing lower bound at the root: assign weights to
-    # elements so every mask's total weight stays <= 1; the total
-    # weight lower-bounds any cover. Several element orders, keep max.
-    if upper > root_lb and upper > 3:
-        elem_idx = {e: [i for i, m in enumerate(masks) if m >> e & 1]
-                    for e in elems}
-        rng = random.Random(20251226)
-        orders = [sorted(elems, key=lambda e: len(elem_idx[e])),
-                  sorted(elems, key=lambda e: -len(elem_idx[e]))]
-        for _ in range(24):
-            o = elems[:]
-            rng.shuffle(o)
-            orders.append(o)
-        for order in orders:
-            cap = [1.0] * len(masks)
+    def fractional_packing_bound(uncovered):
+        # Greedy dual-feasible weights: each element takes as much
+        # weight as the tightest subset covering it still allows.
+        best_total = 0.0
+        for order in packing_orders:
+            residual = [1.0] * len(masks)
             total = 0.0
-            for e in order:
-                idx = elem_idx[e]
-                w = min(cap[i] for i in idx)
-                if w > 1e-12:
-                    total += w
-                    for i in idx:
-                        cap[i] -= w
-            # ceil(total), tolerant of float error
-            lb = int(round(total)) if abs(total - round(total)) <= 1e-9 \
-                else int(total) + 1
-            if lb > root_lb:
-                root_lb = lb
-                if root_lb >= upper:
+            for elem in order:
+                if not (uncovered >> elem & 1):
+                    continue
+                weight = min(residual[i] for i in covering[elem])
+                if weight > 0:
+                    total += weight
+                    for i in covering[elem]:
+                        residual[i] -= weight
+            if total > best_total:
+                best_total = total
+        return math.ceil(best_total - 1e-9)
+
+    def lower_bound(uncovered):
+        max_gain = max(popcount(mask & uncovered) for mask in masks)
+        bound = -(-popcount(uncovered) // max_gain)
+        # Integral packing bound.
+        remaining, packed = uncovered, 0
+        for elem in by_rarity:
+            if remaining >> elem & 1:
+                packed += 1
+                remaining &= ~neighbourhood[elem]
+                if not remaining:
                     break
-    if upper <= root_lb:
-        return answer + upper
+        bound = max(bound, packed)
+        return max(bound, fractional_packing_bound(uncovered))
 
-    rng = random.Random(987654321)
-    for _ in range(32 if upper > 3 else 0):
-        cand = greedy(uncovered, masks, rng)
-        if cand < upper:
-            upper = cand
-            if upper <= root_lb:
-                return answer + upper
+    failed = {}  # uncovered mask -> largest budget proven insufficient
 
-    # Decision search: can `rest` be covered with k masks?
-    # Branch on the uncovered element with fewest covering masks.
-    memo = {}
-    elem_count = {e: len(elem_masks[e]) for e in elems}
-
-    def can(rest, k):
-        if not rest:
+    def coverable(uncovered, budget):
+        """Decision search: can `uncovered` be covered within budget?"""
+        if not uncovered:
             return True
-        if k <= 0:
+        if budget <= 0:
             return False
-        if (rest.bit_count() + max_size - 1) // max_size > k:
+        if lower_bound(uncovered) > budget:
             return False
-        if memo.get(rest, -1) >= k:
+        if failed.get(uncovered, -1) >= budget:
             return False
-        if k == 1:
-            return any(m & rest == rest for m in masks)
-        if packing_lb(rest, k) > k:
-            return False
-        # choose branching element
-        chosen = -1
-        chosen_count = 10 ** 9
-        r = rest
-        while r:
-            lsb = r & -r
-            e = lsb.bit_length() - 1
-            c = elem_count[e]
-            if c < chosen_count:
-                chosen_count = c
-                chosen = e
-                if c <= 2:
+
+        # Branch on the uncovered element with fewest covering subsets.
+        branch_sets = None
+        rest = uncovered
+        while rest:
+            bit = rest & -rest
+            elem = bit.bit_length() - 1
+            if branch_sets is None or len(covering[elem]) < len(branch_sets):
+                branch_sets = covering[elem]
+                if len(branch_sets) <= 1:
                     break
-            r ^= lsb
-        parts = sorted((m & rest for m in elem_masks[chosen]),
-                       key=int.bit_count, reverse=True)
-        kept = []
-        for p in parts:
-            for q in kept:
-                if p & ~q == 0:
-                    break
-            else:
-                kept.append(p)
-        for p in kept:
-            if can(rest & ~p, k - 1):
+            rest ^= bit
+
+        # Try candidates by descending gain, skipping any whose gain
+        # is dominated by another candidate's gain.
+        gains = sorted(
+            ((masks[i] & uncovered) for i in branch_sets),
+            key=popcount, reverse=True,
+        )
+        tried = []
+        for gain in gains:
+            if any(gain | other == other for other in tried):
+                continue
+            tried.append(gain)
+            if coverable(uncovered & ~gain, budget - 1):
                 return True
-        memo[rest] = k
+        failed[uncovered] = max(failed.get(uncovered, -1), budget)
         return False
 
-    for k in range(root_lb, upper):
-        if can(uncovered, k):
-            return answer + k
-    return answer + upper
+    for budget in range(lower_bound(uncovered0), upper):
+        if coverable(uncovered0, budget):
+            return base + budget
+    return base + upper
+
+
+def solve_text(text):
+    nums = iter(text.split())
+    try:
+        cases = int(next(nums))
+    except StopIteration:
+        return ""
+    answers = []
+    for _ in range(cases):
+        try:
+            universe_size = int(next(nums))
+            subset_count = int(next(nums))
+        except StopIteration:
+            break
+        masks = []
+        for _ in range(subset_count):
+            try:
+                k = int(next(nums))
+            except StopIteration:
+                k = 0
+            mask = 0
+            for _ in range(k):
+                try:
+                    elem = int(next(nums))
+                except StopIteration:
+                    break
+                if 0 <= elem < universe_size:
+                    mask |= 1 << elem
+            masks.append(mask)
+        answers.append(str(solve_case(universe_size, masks)))
+    return "\n".join(answers) + ("\n" if answers else "")
 
 
 def main():
-    inp = sorted(glob.glob('/input/*.in'))
-    raw = open(inp[0],'rb').read() if inp else sys.stdin.buffer.read()
-    data = list(map(int, raw.split()))
-    if not data:
-        return
-    pos = 1
-    t = data[0]
-    out = []
-    n = len(data)
-    for _ in range(t):
-        if pos + 1 >= n + 1 or pos >= n:
-            break
-        U = data[pos]
-        M = data[pos + 1]
-        pos += 2
-        masks = []
-        for _ in range(M):
-            k = data[pos]
-            pos += 1
-            mask = 0
-            for _ in range(k):
-                mask |= 1 << data[pos]
-                pos += 1
-            masks.append(mask)
-        out.append(str(solve_one(U, masks)))
-    text = "\n".join(out) + ("\n" if out else "")
-    if inp:
-        os.makedirs('/output', exist_ok=True)
-        open('/output/' + os.path.basename(inp[0])[:-3] + '.out', 'w').write(text)
+    inputs = sorted(glob.glob("/input/*.in"))
+    if inputs:
+        os.makedirs("/output", exist_ok=True)
+        for path in inputs:
+            with open(path, "r", encoding="utf-8") as fh:
+                result = solve_text(fh.read())
+            name = os.path.splitext(os.path.basename(path))[0]
+            with open(os.path.join("/output", name + ".out"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(result)
     else:
-        sys.stdout.write(text)
+        sys.stdout.write(solve_text(sys.stdin.read()))
 
 
 if __name__ == "__main__":
